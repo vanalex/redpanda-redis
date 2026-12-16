@@ -1,0 +1,1 @@
+Apache Iceberg compaction combines small data files to reduce query overhead.

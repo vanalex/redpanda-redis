@@ -1,0 +1,1 @@
+Redis stores vectors and supports nearest neighbor search using an HNSW index.

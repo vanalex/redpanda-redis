@@ -1,0 +1,68 @@
+x-app: &app
+  build: .
+  volumes:
+    - ./data:/data:ro
+services:
+  broker:
+    image: docker.redpanda.com/redpandadata/redpanda:v25.2.4
+    command: [redpanda, start, --mode, dev-container, --smp, "1", --kafka-addr, "0.0.0.0:9092", --advertise-kafka-addr, "broker:9092"]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster info -X brokers=broker:9092 >/dev/null"]
+      interval: 4s
+      timeout: 5s
+      retries: 30
+    volumes: [logdata:/var/lib/redpanda/data]
+  redis:
+    image: redis:8.2
+    volumes: [vectors:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  setup:
+    environment:
+      MODE: ${MODE:-local}
+    <<: *app
+    command: [setup]
+    depends_on:
+      broker: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  mock:
+    build: .
+    command: [mock]
+  connect:
+    image: docker.redpanda.com/redpandadata/connect:4.49.0
+    command: ["run", "/pipeline.yaml"]
+    volumes: ["./pipeline.yaml:/pipeline.yaml:ro"]
+    environment:
+      TOKEN: ${OPENAI_API_KEY:-local}
+      BASE: ${EMBEDDING_URL:-http://mock:8080/v1}
+      MODE: ${MODE:-local}
+    depends_on:
+      setup: {condition: service_completed_successfully}
+      mock: {condition: service_started}
+  connect-wiki:
+    image: docker.redpanda.com/redpandadata/connect:4.49.0
+    profiles: [wiki]
+    command: ["run", "/ingest-wiki.yaml"]
+    volumes: ["./ingest-wiki.yaml:/ingest-wiki.yaml:ro"]
+    environment:
+      MODE: ${MODE:-local}
+      WIKI: ${WIKI:-enwiki}
+      WIKI_INTERVAL: ${WIKI_INTERVAL:-2s}
+      WIKI_USER_AGENT: ${WIKI_USER_AGENT:-redpanda-redis-demo/0.1 (local development)}
+    depends_on:
+      setup: {condition: service_completed_successfully}
+  cli:
+    <<: *app
+    profiles: [tools]
+    environment:
+      MODE: ${MODE:-local}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      CHAT_MODEL: ${CHAT_MODEL:-gpt-4o-mini}
+    depends_on:
+      connect: {condition: service_started}
+volumes:
+  logdata:
+  vectors:

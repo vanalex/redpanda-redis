@@ -1,0 +1,1 @@
+Redpanda retains events in partitions. Consumers can replay the event log after a failure.

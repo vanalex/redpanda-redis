@@ -1,0 +1,37 @@
+input:
+  kafka:
+    addresses: ["broker:9092"]
+    topics: ["documents-${MODE}"]
+    consumer_group: "index-${MODE}"
+    start_from_oldest: true
+pipeline:
+  processors:
+    - try:
+        - branch:
+            request_map: 'root = {"model": "text-embedding-3-small", "input": this.text}'
+            processors:
+              # Plain HTTP call to the OpenAI-compatible endpoint (openai_embeddings
+              # needs an Enterprise licence in Connect 4.49)
+              - http:
+                  url: "${BASE}/embeddings"
+                  verb: POST
+                  headers:
+                    Authorization: "Bearer ${TOKEN}"
+                    Content-Type: application/json
+            result_map: 'root.embedding = this.data.index(0).embedding'
+        - mapping: |
+            root = if this.embedding.length() == 1536 && this.id.length() > 0 {
+              this
+            } else { throw("Invalid document or dimension") }
+        - redis:
+            url: redis://redis:6379
+            command: JSON.SET
+            args_mapping: 'root = [ "doc:${MODE}:" + this.id, "$", this.string() ]'
+output:
+  switch:
+    cases:
+      - check: errored()
+        output:
+          reject: '${! error() }'
+      - output:
+          stdout: {}

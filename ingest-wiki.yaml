@@ -1,0 +1,75 @@
+# Wikipedia live edits -> Redpanda topic documents-${MODE}
+# The existing pipeline.yaml then embeds them and writes them to Redis unchanged.
+input:
+  http_client:
+    url: https://stream.wikimedia.org/v2/stream/recentchange
+    verb: GET
+    headers:
+      User-Agent: "${WIKI_USER_AGENT}"
+      Accept: text/event-stream
+    stream:
+      enabled: true
+      reconnect: true
+      scanner:
+        lines: {}
+pipeline:
+  processors:
+    # Server-Sent Events: keep only "data: {...}" lines and parse the JSON
+    - mapping: |
+        let line = content().string()
+        root = if $line.has_prefix("data: ") {
+          $line.trim_prefix("data: ").parse_json()
+        } else { deleted() }
+    # Only human edits and new articles on English Wikipedia
+    - mapping: |
+        root = if this.wiki == "${WIKI:enwiki}" && this.namespace == 0 &&
+                  ["edit", "new"].contains(this.type) && !(this.bot | false) {
+          this
+        } else { deleted() }
+    # Limits calls to Wikipedia, and to the embedding API downstream
+    - rate_limit:
+        resource: wiki
+    # Fetch the article summary for the edited page
+    - branch:
+        request_map: |
+          meta summary_url = this.server_url + "/api/rest_v1/page/summary/" +
+                             this.title.replace_all(" ", "_").escape_url_query()
+          root = ""
+        processors:
+          - http:
+              url: '${! @summary_url }'
+              verb: GET
+              headers:
+                User-Agent: "${WIKI_USER_AGENT}"
+        result_map: 'root.extract = this.extract'
+    # Drop pages whose summary could not be fetched (deleted, redirects, 404)
+    - catch:
+        - log:
+            level: WARN
+            message: 'skipping ${! json("title") }: ${! error() }'
+        - mapping: 'root = deleted()'
+    # Same shape that app.py publishes: {id, text, metadata}
+    - mapping: |
+        let extract = (this.extract | "").string().trim()
+        root = if $extract == "" { deleted() } else {
+          {
+            "id": (this.wiki + ":" + this.title).hash("sha256").encode("hex"),
+            "text": this.title + ": " + $extract,
+            "metadata": {
+              "source": "wikipedia",
+              "chunk": 0,
+              "title": this.title,
+              "url": this.meta.uri
+            }
+          }
+        }
+rate_limit_resources:
+  - label: wiki
+    local:
+      count: 1
+      interval: "${WIKI_INTERVAL:2s}"
+output:
+  kafka_franz:
+    seed_brokers: ["broker:9092"]
+    topic: "documents-${MODE}"
+    key: '${! json("id") }'
